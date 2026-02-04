@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2019, 2023, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 2019, 2025, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -35,12 +35,13 @@ import static jdk.incubator.vector.VectorIntrinsics.*;
  * It caches all sorts of goodies that we can't put on java.lang.Class.
  */
 enum LaneType {
-    FLOAT(float.class, Float.class, float[].class, 'F', 24, Float.SIZE, T_FLOAT),
-    DOUBLE(double.class, Double.class, double[].class, 'F', 53, Double.SIZE, T_DOUBLE),
-    BYTE(byte.class, Byte.class, byte[].class, 'I', -1, Byte.SIZE, T_BYTE),
-    SHORT(short.class, Short.class, short[].class, 'I', -1, Short.SIZE, T_SHORT),
-    INT(int.class, Integer.class, int[].class, 'I', -1, Integer.SIZE, T_INT),
-    LONG(long.class, Long.class, long[].class, 'I', -1, Long.SIZE, T_LONG);
+    FLOAT(float.class, Float.class, float[].class, 'F', 24, Float.SIZE, LT_FLOAT, false, float.class),
+    DOUBLE(double.class, Double.class, double[].class, 'F', 53, Double.SIZE, LT_DOUBLE, false, double.class),
+    BYTE(byte.class, Byte.class, byte[].class, 'I', -1, Byte.SIZE, LT_BYTE, false, byte.class),
+    SHORT(short.class, Short.class, short[].class, 'I', -1, Short.SIZE, LT_SHORT, false, short.class),
+    INT(int.class, Integer.class, int[].class, 'I', -1, Integer.SIZE, LT_INT, false, int.class),
+    LONG(long.class, Long.class, long[].class, 'I', -1, Long.SIZE, LT_LONG, false, long.class),
+    FLOAT16(Float16.class, Short.class, short[].class, 'F', 11, Float16.SIZE, LT_FLOAT16, true, short.class);
 
     LaneType(Class<?> elementType,
              Class<?> genericElementType,
@@ -48,7 +49,9 @@ enum LaneType {
              char elementKind,
              int elementPrecision,
              int elementSize,
-             int basicType) {
+             int laneType,
+             boolean syntheticBasicType,
+             Class<?> carrierType) {
         if (elementPrecision <= 0)
             elementPrecision += elementSize;
         this.elementType = elementType;
@@ -66,13 +69,17 @@ enum LaneType {
         // printName.  If we do unsigned or vector or bit lane types,
         // report that condition also.
         this.typeChar = genericElementType.getSimpleName().charAt(0);
-        assert("FDBSIL".indexOf(typeChar) == ordinal()) : this;
-        // Same as in JVMS, org.objectweb.asm.Opcodes, etc.:
-        this.basicType = basicType;
-        assert(basicType ==
-               ( (elementSizeLog2 - /*lg(Byte.SIZE)*/ 3)
-                 | (elementKind == 'F' ? 4 : 8))) : this;
-        assert("....zcFDBSILoav..".charAt(basicType) == typeChar);
+        if (!syntheticBasicType) {
+            assert("FDBSIL".indexOf(typeChar) == ordinal()) : this;
+            // Same as in JVMS, org.objectweb.asm.Opcodes, etc.:
+            assert(laneType ==
+                   ( (elementSizeLog2 - /*lg(Byte.SIZE)*/ 3)
+                     | (elementKind == 'F' ? 4 : 8))) : this;
+            assert("....zcFDBSILoav..".charAt(laneType) == typeChar);
+        }
+        this.laneType = laneType;
+        this.syntheticBasicType = syntheticBasicType;
+        this.carrierType = carrierType;
     }
 
     final Class<?> elementType;
@@ -85,7 +92,10 @@ enum LaneType {
     final int switchKey;  // 1+ordinal(), which is non-zero
     final String printName;
     final char typeChar; // one of "BSILFD"
-    final int basicType;  // lg(size/8) | (kind=='F'?4:kind=='I'?8)
+    final int laneType;  // lg(size/8) | (kind=='F'?4:kind=='I'?8)
+    final boolean syntheticBasicType; // type like Float16 use existing 16bit short as carrier.
+                                      // As per JLS they should be assigned LT_OBJECT(12) basictype
+    final Class<?> carrierType;
 
     private @Stable LaneType asIntegral;
     private @Stable LaneType asFloating;
@@ -178,13 +188,14 @@ enum LaneType {
     // don't optimize properly; see JDK-8161245
 
     static final int
-        SK_FLOAT    = 1,
-        SK_DOUBLE   = 2,
-        SK_BYTE     = 3,
-        SK_SHORT    = 4,
-        SK_INT      = 5,
-        SK_LONG     = 6,
-        SK_LIMIT    = 7;
+        SK_FLOAT     = 1,
+        SK_DOUBLE    = 2,
+        SK_BYTE      = 3,
+        SK_SHORT     = 4,
+        SK_INT       = 5,
+        SK_LONG      = 6,
+        SK_FLOAT16   = 7,
+        SK_LIMIT     = 8;
 
     /*package-private*/
     @ForceInline
@@ -213,7 +224,7 @@ enum LaneType {
         LaneType[] values = values().clone();
         LaneType[] valuesByKey = new LaneType[1+values.length];
         LaneType[] valuesByC0  = new LaneType[C0_MASK+1];
-        LaneType[] valuesByBT  = new LaneType[BT_MASK+1];
+        LaneType[] valuesByLT  = new LaneType[BT_MASK+1];
         for (int ord = 0; ord < values.length; ord++) {
             int key = 1+ord;
             LaneType value = values[ord];
@@ -229,8 +240,8 @@ enum LaneType {
             c0 &= C0_MASK;
             assert(valuesByC0[c0] == null);
             valuesByC0[c0] = value;
-            assert(valuesByBT[value.basicType] == null);
-            valuesByBT[value.basicType] = value;
+            assert(valuesByLT[value.laneType] == null);
+            valuesByLT[value.laneType] = value;
             // set up asIntegral
             if (value.elementKind == 'I') {
                 value.asIntegral = value;
@@ -276,15 +287,16 @@ enum LaneType {
         ENUM_VALUES = values;
         ENUM_FROM_SK = valuesByKey;
         ENUM_FROM_C0 = valuesByC0;
-        ENUM_FROM_BT = valuesByBT;
+        ENUM_FROM_BT = valuesByLT;
     }
 
     static {
-        assert(ofBasicType(T_FLOAT) == FLOAT);
-        assert(ofBasicType(T_DOUBLE) == DOUBLE);
-        assert(ofBasicType(T_BYTE) == BYTE);
-        assert(ofBasicType(T_SHORT) == SHORT);
-        assert(ofBasicType(T_INT) == INT);
-        assert(ofBasicType(T_LONG) == LONG);
+        assert(ofBasicType(LT_FLOAT) == FLOAT);
+        assert(ofBasicType(LT_DOUBLE) == DOUBLE);
+        assert(ofBasicType(LT_BYTE) == BYTE);
+        assert(ofBasicType(LT_SHORT) == SHORT);
+        assert(ofBasicType(LT_INT) == INT);
+        assert(ofBasicType(LT_LONG) == LONG);
+        assert(ofBasicType(LT_FLOAT16) == FLOAT16);
     }
 }
